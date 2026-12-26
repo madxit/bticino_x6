@@ -7,10 +7,12 @@
 Run with:  uv run generate_plate.py [--help]
 
 Modelling frame: X = 114 mm side (screws and clips left/right), Y = 116 mm
-side, Z = 0 at the wall, Z = HEIGHT at the visible face. The STL files are
-exported face down, which is the orientation they should be printed in.
+side, Z = 0 at the wall, Z = HEIGHT at the visible face. All files are
+exported face down, which is the orientation they should be printed in:
+single-colour plates as STL, four-colour plates with diagonal bands as 3MF.
 """
 import argparse
+import zipfile
 from pathlib import Path
 
 import manifold3d as mf
@@ -50,12 +52,18 @@ NOTCH_H = 2.0
 
 SEG = 96
 
-# file name -> (screw seats, side clips)
+# Four-colour plates: equal bands at 45 degrees, from corner to corner, in the order
+# A B C D A B C. Seen from the front with the screws at the top and bottom, their
+# edges rise to the right (so they fall to the right with the screws at the sides).
+COLORS = [("Blue", "#1F5FA8"), ("Yellow", "#F4B92E"), ("Red", "#D6402F"), ("Green", "#2F9462")]
+BANDS = 7
+
+# file name -> (screw seats, side clips); the number keeps the files in this order
 VARIANTS = {
-    "bticino-x6-screws.stl": (True, False),
-    "bticino-x6-screws-clips.stl": (True, True),
-    "bticino-x6-clips.stl": (False, True),
-    "bticino-x6-plain.stl": (False, False),
+    "bticino-x6-1-plain": (False, False),
+    "bticino-x6-2-screws": (True, False),
+    "bticino-x6-3-clips": (False, True),
+    "bticino-x6-4-screws-clips": (True, True),
 }
 
 
@@ -152,28 +160,116 @@ def build(window_length=34.0, row_pitch=45.9, screw_x=96.4, screw_y=45.9, screws
     return plate
 
 
+def split_colors(plate):
+    """Cut a plate into BANDS equal diagonal bands and return one solid per colour."""
+    normal = np.array([1.0, 1.0, 0.0]) / np.sqrt(2)
+    along = plate.to_mesh().vert_properties[:, :3] @ normal
+    edges = np.linspace(along.min(), along.max(), BANDS + 1)
+    parts = [mf.Manifold() for _ in COLORS]
+    rest = plate
+    for i in range(BANDS):
+        band = rest
+        if i < BANDS - 1:
+            rest, band = rest.split_by_plane(normal, edges[i + 1])
+        parts[i % len(COLORS)] += band
+    return parts
+
+
+def print_mesh(solid):
+    """Mesh of a solid turned face down for printing."""
+    g = solid.rotate([180, 0, 0]).translate([0, 0, HEIGHT]).to_mesh()
+    return trimesh.Trimesh(g.vert_properties[:, :3], g.tri_verts)
+
+
+def write_3mf(path, name, meshes):
+    """Write one object made of one part per colour.
+
+    The colours are standard 3MF base materials. The two files in Metadata/ also
+    assign filaments 1-4 to the parts in Bambu Studio / OrcaSlicer and PrusaSlicer.
+    The plate is placed so that it fits on any bed of at least 150 x 150 mm.
+    """
+    n = len(meshes)
+    whole = n + 1
+    materials = "".join(f'<base name="{c}" displaycolor="{rgb}FF"/>' for c, rgb in COLORS)
+    objects = []
+    for i, (mesh, (color, _)) in enumerate(zip(meshes, COLORS)):
+        v = "".join(f'<vertex x="{x:.6f}" y="{y:.6f}" z="{z:.6f}"/>' for x, y, z in mesh.vertices)
+        t = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in mesh.faces)
+        objects.append(f'<object id="{i + 1}" type="model" name="{color}" pid="100" pindex="{i}">'
+                       f"<mesh><vertices>{v}</vertices><triangles>{t}</triangles></mesh></object>\n")
+    components = "".join(f'<component objectid="{i + 1}"/>' for i in range(n))
+    model = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+             '<model unit="millimeter" xml:lang="en-US" '
+             'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+             f'<metadata name="Title">{name}</metadata>\n'
+             f'<resources>\n<basematerials id="100">{materials}</basematerials>\n{"".join(objects)}'
+             f'<object id="{whole}" type="model" name="{name}"><components>{components}</components></object>\n'
+             f'</resources>\n<build><item objectid="{whole}" transform="1 0 0 0 1 0 0 0 1 90 90 0"/></build>\n</model>\n')
+
+    bambu = "".join(f'<part id="{i + 1}" subtype="normal_part"><metadata key="name" value="{c}"/>'
+                    f'<metadata key="extruder" value="{i + 1}"/></part>\n' for i, (c, _) in enumerate(COLORS))
+    bambu = (f'<?xml version="1.0" encoding="UTF-8"?>\n<config>\n<object id="{whole}">'
+             f'<metadata key="name" value="{name}"/><metadata key="extruder" value="1"/>\n{bambu}</object>\n</config>\n')
+    # PrusaSlicer reads the four parts as separate objects, already in the right position
+    prusa = "".join(f'<object id="{i + 1}" instances_count="1"><metadata type="object" key="name" value="{c}"/>'
+                    f'<metadata type="object" key="extruder" value="{i + 1}"/>'
+                    f'<volume firstid="0" lastid="{len(mesh.faces) - 1}">'
+                    f'<metadata type="volume" key="name" value="{c}"/></volume></object>\n'
+                    for i, (mesh, (c, _)) in enumerate(zip(meshes, COLORS)))
+    prusa = f'<?xml version="1.0" encoding="UTF-8"?>\n<config>\n{prusa}</config>\n'
+
+    files = {
+        "[Content_Types].xml":
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+            '<Default Extension="config" ContentType="text/xml"/></Types>\n',
+        "_rels/.rels":
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+            'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>\n',
+        "3D/3dmodel.model": model,
+        "Metadata/model_settings.config": bambu,
+        "Metadata/Slic3r_PE_model.config": prusa,
+    }
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for file, text in files.items():
+            # default ZipInfo date: identical input gives an identical file
+            z.writestr(zipfile.ZipInfo(file), text, zipfile.ZIP_DEFLATED, 9)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--window-length", type=float, default=34.0, help="long side of a switch window (default 34)")
     ap.add_argument("--row-pitch", type=float, default=45.9, help="distance between the two window rows (default 45.9)")
     ap.add_argument("--screw-x", type=float, default=96.4, help="screw spacing along the 114 mm side (default 96.4)")
     ap.add_argument("--screw-y", type=float, default=45.9, help="screw spacing along the 116 mm side (default 45.9)")
-    ap.add_argument("--output-dir", default="stl", help="folder for the STL files (default stl)")
+    ap.add_argument("--output-dir", default=".", help="folder that will contain stl/ and 3mf/ (default: this one)")
     a = ap.parse_args()
     if a.row_pitch - a.window_length < 3:
         ap.error("the bar between the two window rows would be thinner than 3 mm")
 
     out = Path(a.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    (out / "stl").mkdir(parents=True, exist_ok=True)
+    (out / "3mf").mkdir(exist_ok=True)
     for name, (screws, clips) in VARIANTS.items():
         plate = build(a.window_length, a.row_pitch, a.screw_x, a.screw_y, screws, clips)
-        plate = plate.rotate([180, 0, 0]).translate([0, 0, HEIGHT])   # face down for printing
-        g = plate.to_mesh()
-        mesh = trimesh.Trimesh(g.vert_properties[:, :3], g.tri_verts)
+        mesh = print_mesh(plate)
         if not mesh.is_watertight or len(plate.decompose()) != 1:
             raise SystemExit(f"{name}: generated mesh is not a single watertight solid")
-        mesh.export(out / name)
-        print(f"{out / name}: size {mesh.extents.round(2).tolist()} mm, volume {mesh.volume / 1000:.1f} cm3")
+        path = out / "stl" / f"{name}.stl"
+        mesh.export(path)
+        print(f"{path}: size {mesh.extents.round(2).tolist()} mm, volume {mesh.volume / 1000:.1f} cm3")
+
+        parts = [print_mesh(p) for p in split_colors(plate)]
+        if not all(p.is_watertight for p in parts) or abs(sum(p.volume for p in parts) - mesh.volume) > 0.1:
+            raise SystemExit(f"{name}: the colour parts do not add up to the plate")
+        path = out / "3mf" / f"{name}-4-colors.3mf"
+        write_3mf(path, name, parts)
+        volumes = ", ".join(f"{c} {p.volume / 1000:.1f}" for (c, _), p in zip(COLORS, parts))
+        print(f"{path}: {volumes} cm3")
 
 
 if __name__ == "__main__":
